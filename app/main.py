@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from .artifacts import discover_adapters, load_adapter, load_base
 from .adapters import AdapterLoadError, AdapterStore
@@ -20,10 +21,36 @@ from .schemas import (
     PredictRequest,
     PredictResponse,
     PredictResult,
+    StreamErrorLine,
+    StreamResultLine,
+    StreamSummaryLine,
 )
 from .service import BatchError, Predictor, new_batch_id
 
 LOG = logging.getLogger("adapter_classifier")
+
+NDJSON_MEDIA_TYPE = "application/x-ndjson"
+
+# Documented shape of one NDJSON line (the stream mixes the three types).
+_NDJSON_LINE_SCHEMA = {
+    "description": (
+        "One JSON object per line: result/error lines in row-completion "
+        "order, then exactly one summary line."
+    ),
+    "oneOf": [
+        StreamResultLine.model_json_schema(),
+        StreamErrorLine.model_json_schema(),
+        StreamSummaryLine.model_json_schema(),
+    ],
+}
+
+
+def _wants_ndjson(req, request: Request) -> bool:
+    """Streaming is opt-in: ``stream: true`` in the body or an NDJSON Accept."""
+    if req.stream:
+        return True
+    accept = request.headers.get("accept", "")
+    return "application/x-ndjson" in accept or "application/ndjson" in accept
 
 
 def _make_loader(adapter_root: Path, base: LinearClassifier):
@@ -138,7 +165,32 @@ def create_app(
         "/predict",
         response_model=PredictResponse,
         summary="Score one batch; each row names its adapter",
+        description=(
+            "Default: one JSON document with all rows in input order.\n\n"
+            "Set `\"stream\": true` in the body or send "
+            "`Accept: application/x-ndjson` to get an NDJSON stream instead: "
+            "one JSON object per line, rows emitted in completion order (a "
+            "slow adapter load no longer holds back finished rows), each "
+            "line carrying the original row `index`. Result lines reuse the "
+            "same fields as the JSON mode (`type: \"result\"`); a row whose "
+            "adapter fails to load becomes a `type: \"error\"` line and the "
+            "rest of the batch continues; the last line is "
+            "`type: \"summary\"` with `succeeded`/`failed` counts. At most "
+            "two rows per response are started-but-not-yet-sent, and a row's "
+            "adapter lease is returned before its line is sent, so a paused "
+            "client never pins residency slots. If the client disconnects, "
+            "remaining rows stop starting and this request's leases are "
+            "returned; shared loads keep serving other requests."
+        ),
         responses={
+            200: {
+                "description": (
+                    "JSON document by default; an NDJSON stream when "
+                    "`stream` is true or the client sends "
+                    "`Accept: application/x-ndjson`."
+                ),
+                "content": {NDJSON_MEDIA_TYPE: {"schema": _NDJSON_LINE_SCHEMA}},
+            },
             400: {"model": ErrorDetail, "description": "Bad feature vector"},
             422: {"model": ErrorDetail, "description": "Schema validation error"},
             503: {
@@ -147,10 +199,31 @@ def create_app(
             },
         },
     )
-    async def predict(req: PredictRequest, request: Request) -> PredictResponse:
+    async def predict(req: PredictRequest, request: Request):
         batch_id = req.batch_id or new_batch_id()
         predictor: Predictor = request.app.state.predictor
         items = [(row.adapter, row.features, row.external_id) for row in req.items]
+
+        if _wants_ndjson(req, request):
+
+            async def lines():
+                async for line in predictor.stream_batch(
+                    items,
+                    return_probabilities=req.return_probabilities,
+                    batch_id=batch_id,
+                ):
+                    yield json.dumps(line, ensure_ascii=False) + "\n"
+
+            return StreamingResponse(
+                lines(),
+                media_type=NDJSON_MEDIA_TYPE,
+                headers={
+                    "X-Batch-Id": batch_id,
+                    "Cache-Control": "no-cache",
+                    "X-Accel-Buffering": "no",
+                },
+            )
+
         try:
             results, timing = await predictor.predict_batch(
                 items, return_probabilities=req.return_probabilities

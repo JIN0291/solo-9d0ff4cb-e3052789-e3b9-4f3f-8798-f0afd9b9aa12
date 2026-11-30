@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, Field, field_validator
 
 from .adapters import ADAPTER_NAME_RE
@@ -40,6 +42,14 @@ class PredictRequest(BaseModel):
     )
     return_probabilities: bool = Field(
         default=False, description="Include softmax probabilities per row."
+    )
+    stream: bool = Field(
+        default=False,
+        description=(
+            "Return an NDJSON stream (media type application/x-ndjson): one "
+            "JSON object per line, rows in completion order, a summary line "
+            "last. Also enabled via an 'Accept: application/x-ndjson' header."
+        ),
     )
     batch_id: str | None = Field(
         default=None, max_length=128, description="Optional caller batch id."
@@ -91,3 +101,39 @@ class ErrorDetail(BaseModel):
     adapter: str | None = None
     index: int | None = None
     batch_id: str | None = None
+
+
+# --- NDJSON streaming mode -------------------------------------------------
+# One JSON object per line, in this order: zero or more result/error lines
+# (in row-completion order), then exactly one summary line.
+
+
+class StreamResultLine(PredictResult):
+    """A finished row; same fields as the JSON-mode ``PredictResult``."""
+
+    type: Literal["result"] = "result"
+
+
+class StreamErrorBody(BaseModel):
+    code: str = Field(description="'adapter_load_failed', 'invalid_features', or 'internal_error'.")
+    message: str
+
+
+class StreamErrorLine(BaseModel):
+    """A row that failed; the rest of the batch keeps going."""
+
+    type: Literal["error"] = "error"
+    index: int
+    external_id: str | None
+    adapter: str
+    error: StreamErrorBody
+
+
+class StreamSummaryLine(BaseModel):
+    """Final line of every stream: row counts and timing for the whole batch."""
+
+    type: Literal["summary"] = "summary"
+    batch_id: str | None
+    succeeded: int
+    failed: int
+    timing: BatchTiming

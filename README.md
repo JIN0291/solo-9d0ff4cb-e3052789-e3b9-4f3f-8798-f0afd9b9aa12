@@ -25,7 +25,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| POST | `/predict` | 一批逐行推理，每条带 `adapter`；按输入顺序返回 `index` |
+| POST | `/predict` | 一批逐行推理，每条带 `adapter`；默认按输入顺序返回 JSON。`"stream": true` 或 `Accept: application/x-ndjson` 时改为 NDJSON 流式响应（见下） |
 | GET | `/adapters` | 当前驻留/加载中的适配器、pin 数、等待数、统计 |
 | GET | `/health` | 底座维度、可见适配器文件、驻留上限 |
 | GET | `/docs`, `/openapi.json` | Swagger UI / 机器可读 schema |
@@ -48,6 +48,70 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 响应里每行有 `index / adapter / label / label_name / logits`（可选 `probabilities`），
 并附带 `timing`（等槽位耗时 vs 计算耗时）和批后 `residency` 快照。
 本批用了 4 个不同适配器而驻留上限是 2，依然一次跑完且顺序与结果同逐条推理一致。
+
+## 流式 NDJSON 模式
+
+适配器加载慢时，分类作业不必等整批算完：`/predict` 可选地返回
+`application/x-ndjson` 流，**按完成顺序**逐行下发。开启方式（二选一）：
+
+- 请求体加 `"stream": true`；或
+- 请求头 `Accept: application/x-ndjson`。
+
+```bash
+curl -N -X POST http://localhost:8000/predict \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/x-ndjson' \
+  -d '{
+        "batch_id": "daily-risk-run-42",
+        "items": [
+          {"adapter": "risk",    "features": [0.1,-0.2,0.3,0.4,-0.5,0.6,0.7,-0.8], "external_id": "r0"},
+          {"adapter": "finance", "features": [0.2,0.1,-0.3,0.5,0.2,-0.1,0.4,0.3],  "external_id": "r1"},
+          {"adapter": "broken",  "features": [0.3,-0.1,0.2,0.1,0.4,-0.6,0.1,0.2],  "external_id": "r2"}
+        ]
+      }'
+```
+
+每行一个 JSON 对象，三种 `type`：
+
+```json
+{"type":"result","index":1,"external_id":"r1","adapter":"finance","label":1,"label_name":"beta","logits":[...]}
+{"type":"error","index":2,"external_id":"r2","adapter":"broken","error":{"code":"adapter_load_failed","message":"..."}}
+{"type":"summary","batch_id":"daily-risk-run-42","succeeded":2,"failed":1,"timing":{"total_ms":...,"residency_wait_ms":...,"compute_ms":...}}
+```
+
+- **成功行**沿用 JSON 模式的全部预测字段（`index / external_id / adapter / label /
+  label_name / logits`，可选 `probabilities`），`index` 是原始行号，与输入顺序无关。
+- **单行失败**（适配器加载失败、特征维度不对）只产生该行的 `error` 行，其余行继续；
+  不再整批 503/400（schema 校验失败仍是 422）。
+- **summary 行**永远最后，给出整批成功/失败行数与耗时。
+
+流式语义（`app/service.py` 的 `Predictor.stream_batch`）：
+
+- **背压窗口为 2**：每个响应最多两行"已开始但尚未发完"，发完一行才开始下一行；
+  客户端读得慢时，在飞行的工作（和租约占用）因此有界。
+- **先发还租约再发结果**：行内算完 logits 即释放适配器 pin，然后才把行交给发送端；
+  客户端暂停接收也不会占着驻留槽位。
+- **客户端断开**：停止取新行，取消在飞行行并归还本次请求的租约；共享加载被
+  `AdapterStore` shield 保护，继续完成并服务其他请求。
+- 默认 JSON 模式行为不变。
+
+Python 客户端示例：
+
+```python
+import json
+
+import httpx
+
+with httpx.Client() as client:
+    with client.stream("POST", "http://localhost:8000/predict",
+                       json={"stream": True, "items": items}) as resp:
+        for line in resp.iter_lines():
+            if not line:
+                continue
+            row = json.loads(line)
+            if row["type"] == "summary":
+                print("done:", row["succeeded"], "ok /", row["failed"], "failed")
+```
 
 ## 模型与适配器
 
@@ -98,7 +162,9 @@ pytest -q
 
 覆盖：超限批次顺序与数值一致、并发批共用上限且峰值不超、同一适配器只加载一次、
 加载中占槽、失败归还名额并整批 503、损坏适配器、在用适配器不被淘汰、LRU 淘汰、
-等待者不阻塞命中、`/docs` 与 OpenAPI 可用。
+等待者不阻塞命中、`/docs` 与 OpenAPI 可用；流式模式另覆盖：完成顺序下发、
+在飞行窗口 ≤2、单行失败隔离与 summary 计数、慢读后断开（真 socket）时归还租约、
+停止取新行且共享加载继续服务其他请求。
 
 ## 目录
 
